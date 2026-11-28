@@ -1178,6 +1178,7 @@ async def monthly_rollover(request: Request):
         "CURRENT_SUMMIT_DAY_3_DATE": day_3_date,
         "CURRENT_SUMMIT_DAY_5_DATE": day_5_date,
         "CURRENT_SUMMIT_OVERLAP_IN_MONTH": overlap_str,
+        "LATE_REGISTRATION_PERIOD": "FALSE",
     }
     if bonus_value:
         carl_custom_value_updates["CURRENT_SUMMIT_BONUS_VALUE"] = bonus_value
