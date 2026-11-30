@@ -431,47 +431,47 @@ def _sync_contact_to_maria(first_name: str, last_name: str, email: str, phone: s
 
     contact_id = _find_maria_contact(email)
 
-    created = False
-    if not contact_id:
-        try:
-            create_body: Dict[str, str] = {
-                "firstName": first_name,
-                "lastName": last_name,
-                "email": email,
-                "locationId": GHL_LOCATION_ID_MARIA,
-            }
-            if phone:
-                create_body["phone"] = phone
-            resp = requests.post(
-                f"{GHL_API_BASE}/contacts/",
-                headers={**MARIA_HEADERS, "Content-Type": "application/json"},
-                json=create_body,
-                timeout=15,
-            )
-            resp.raise_for_status()
-            contact_id = resp.json().get("contact", {}).get("id")
-            created = True
-            logging.info(f"✅ Maria CRM: created contact {contact_id} for {first_name} {last_name} ({email})")
-        except Exception as e:
-            logging.error(f"❌ Maria CRM contact creation failed for {email}: {e}")
-            return {"status": "error", "step": "create", "error": str(e)}
+    if contact_id:
+        logging.info(f"👤 Maria CRM: contact already exists ({contact_id}) for {email} — skipping")
+        return {"status": "already_exists", "contact_id": contact_id, "created": False}
+
+    try:
+        create_body: Dict[str, str] = {
+            "firstName": first_name,
+            "lastName": last_name,
+            "email": email,
+            "locationId": GHL_LOCATION_ID_MARIA,
+        }
+        if phone:
+            create_body["phone"] = phone
+        resp = requests.post(
+            f"{GHL_API_BASE}/contacts/",
+            headers={**MARIA_HEADERS, "Content-Type": "application/json"},
+            json=create_body,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        contact_id = resp.json().get("contact", {}).get("id")
+        logging.info(f"✅ Maria CRM: created contact {contact_id} for {first_name} {last_name} ({email})")
+    except Exception as e:
+        logging.error(f"❌ Maria CRM contact creation failed for {email}: {e}")
+        return {"status": "error", "step": "create", "error": str(e)}
 
     if contact_id:
-        segment_tag = "new-lead" if created else "returning"
         try:
             resp = requests.post(
                 f"{GHL_API_BASE}/contacts/{contact_id}/tags",
                 headers={**MARIA_HEADERS, "Version": "v3", "Content-Type": "application/json"},
-                json={"tags": ["currently registered", segment_tag]},
+                json={"tags": ["currently registered", "new-lead"]},
                 timeout=15,
             )
             resp.raise_for_status()
-            logging.info(f"🏷️ Maria CRM: tagged {contact_id} 'currently registered' + '{segment_tag}'")
+            logging.info(f"🏷️ Maria CRM: tagged {contact_id} 'currently registered' + 'new-lead'")
         except Exception as e:
             logging.error(f"❌ Maria CRM tag failed for {contact_id}: {e}")
-            return {"status": "partial", "contact_id": contact_id, "created": created, "tag_error": str(e)}
+            return {"status": "partial", "contact_id": contact_id, "tag_error": str(e)}
 
-    return {"status": "synced", "contact_id": contact_id, "created": created}
+    return {"status": "synced", "contact_id": contact_id, "created": True}
 
 
 def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: str = None) -> Dict[str, Any]:
