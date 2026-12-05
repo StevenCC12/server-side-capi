@@ -66,6 +66,7 @@ WALLET_ALERT_COOLDOWN = 6 * 3600
 
 # --- Pending Orders / Slack Config ---
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
+SLACK_WEBHOOK_URL_WALLET = os.getenv("SLACK_WEBHOOK_URL_WALLET", SLACK_WEBHOOK_URL)
 PENDING_SPREADSHEET_ID = "1UFM8sHEmf8VUdJNadHbx98gJtnoaVyGej-0fesx-U1Q"
 
 PURCHASE_DEFAULT_VALUE = 21997.00
@@ -893,7 +894,7 @@ async def webhook_purchase(request: Request):
 
 def _check_wallet_and_notify():
     global _last_wallet_alert_time
-    if not SLACK_WEBHOOK_URL:
+    if not SLACK_WEBHOOK_URL_WALLET:
         return
     if time.time() - _last_wallet_alert_time < WALLET_ALERT_COOLDOWN:
         return
@@ -910,7 +911,7 @@ def _check_wallet_and_notify():
         if balance >= WALLET_LOW_THRESHOLD:
             return
         _last_wallet_alert_time = time.time()
-        requests.post(SLACK_WEBHOOK_URL, json={
+        requests.post(SLACK_WEBHOOK_URL_WALLET, json={
             "text": (f"⚠️ GHL wallet balance is *${balance:.2f}* "
                      f"(threshold: ${WALLET_LOW_THRESHOLD:.0f}). "
                      f"Top up to avoid SMS/email failures.")
