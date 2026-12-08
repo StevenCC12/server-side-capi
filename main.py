@@ -1,6 +1,6 @@
 import logging
 import sys
-from fastapi import FastAPI, Request, HTTPException, Body
+from fastapi import FastAPI, Request, HTTPException, Body, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
 import requests
@@ -411,7 +411,7 @@ def _find_maria_contact(email: str) -> Optional[str]:
             f"{GHL_API_BASE}/contacts/search/duplicate",
             headers=MARIA_HEADERS,
             params={"locationId": GHL_LOCATION_ID_MARIA, "email": email},
-            timeout=15,
+            timeout=10,
         )
         resp.raise_for_status()
         existing = resp.json().get("contact")
@@ -419,6 +419,8 @@ def _find_maria_contact(email: str) -> Optional[str]:
             contact_id = existing.get("id")
             logging.info(f"👥 Maria CRM: found contact {contact_id} for {email}")
             return contact_id
+    except requests.exceptions.Timeout:
+        logging.error(f"❌ Maria CRM lookup TIMED OUT for {email} (10s)")
     except Exception as e:
         logging.error(f"❌ Maria CRM lookup failed for {email}: {e}")
     return None
@@ -495,7 +497,7 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
                 f"{GHL_API_BASE}/contacts/{contact_id}/tags",
                 headers={**MARIA_HEADERS, "Version": "v3", "Content-Type": "application/json"},
                 json={"tags": [tag]},
-                timeout=15,
+                timeout=10,
             )
             resp.raise_for_status()
             logging.info(f"🏷️ Maria sync: added tag '{tag}' to {contact_id} ({email})")
@@ -507,7 +509,7 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
                 f"{GHL_API_BASE}/contacts/{contact_id}/tags",
                 headers={**MARIA_HEADERS, "Version": "v3", "Content-Type": "application/json"},
                 json={"tags": [tag]},
-                timeout=15,
+                timeout=10,
             )
             resp.raise_for_status()
             logging.info(f"🏷️ Maria sync: removed tag '{tag}' from {contact_id} ({email})")
@@ -516,8 +518,8 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
             resp = requests.put(
                 f"{GHL_API_BASE}/contacts/{contact_id}",
                 headers={**MARIA_HEADERS, "Content-Type": "application/json"},
-                json={"dnd": True, "dndSettings": {"Email": {"status": "active", "message": "Synced from Carl CRM"}}},
-                timeout=15,
+                json={"dndSettings": {"Email": {"status": "active", "message": "Synced from Carl CRM"}}},
+                timeout=10,
             )
             resp.raise_for_status()
             logging.info(f"🔇 Maria sync: Email DND enabled for {contact_id} ({email})")
@@ -526,7 +528,7 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
             resp = requests.delete(
                 f"{GHL_API_BASE}/contacts/{contact_id}",
                 headers=MARIA_HEADERS,
-                timeout=15,
+                timeout=10,
             )
             resp.raise_for_status()
             logging.info(f"🗑️ Maria sync: deleted contact {contact_id} ({email})")
@@ -534,6 +536,9 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
         else:
             return {"status": "error", "reason": f"Unknown action: {action}"}
 
+    except requests.exceptions.Timeout:
+        logging.error(f"❌ Maria sync {action} TIMED OUT for {contact_id} ({email}) — 10s limit")
+        return {"status": "error", "action": action, "contact_id": contact_id, "error": "timeout (10s)"}
     except Exception as e:
         logging.error(f"❌ Maria sync {action} failed for {contact_id} ({email}): {e}")
         return {"status": "error", "action": action, "contact_id": contact_id, "error": str(e)}
@@ -1327,43 +1332,66 @@ def _extract_email_from_webhook(body: dict) -> str:
             ).strip().lower()
 
 
+def _extract_name_from_webhook(body: dict) -> str:
+    """Extract contact name from GHL's standard webhook payload."""
+    contact = body.get("contact") or body
+    first = contact.get("first_name") or contact.get("firstName") or body.get("first_name") or body.get("firstName") or ""
+    last = contact.get("last_name") or contact.get("lastName") or body.get("last_name") or body.get("lastName") or ""
+    return f"{first} {last}".strip() or "(unknown)"
+
+
+def _do_maria_sync(route: str, email: str, name: str, action: str, tag: str = None):
+    """Run a Maria sync in the background. Logs and Slack-alerts on failure."""
+    try:
+        result = _sync_action_to_maria(email=email, action=action, tag=tag)
+        logging.info(f"[MARIA SYNC] {route} result for {email}: {json.dumps(result, default=str)}")
+        if result.get("status") == "error":
+            _send_slack_message(f"⚠️ Maria sync failed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {result.get('error', 'unknown')}")
+    except Exception as e:
+        logging.error(f"❌ [MARIA SYNC] {route} background task crashed for {email}: {e}")
+        _send_slack_message(f"🔥 Maria sync crashed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {e}")
+
+
 @app.post("/webhook/sync-to-maria/cant-attend")
-async def sync_maria_cant_attend(request: Request):
+async def sync_maria_cant_attend(request: Request, bg: BackgroundTasks):
     """Carl tag 'can't attend' → add same tag in Maria's CRM."""
+    logging.info(f"[WEBHOOK ARRIVED] /sync-to-maria/cant-attend at {datetime.now(timezone.utc).isoformat()}")
     body = await request.json()
     email = _extract_email_from_webhook(body)
     if not email:
         raise HTTPException(status_code=400, detail="No email found in payload")
-    logging.info(f"[MARIA SYNC] cant-attend for {email}")
-    result = _sync_action_to_maria(email=email, action="add_tag", tag="can't attend")
-    logging.info(f"[MARIA SYNC] Result: {json.dumps(result, default=str)}")
-    return result
+    name = _extract_name_from_webhook(body)
+    logging.info(f"[MARIA SYNC] cant-attend queued for {name} ({email})")
+    bg.add_task(_do_maria_sync, "/sync-to-maria/cant-attend", email, name, "add_tag", "can't attend")
+    return {"status": "accepted", "route": "cant-attend", "email": email}
 
 
 @app.post("/webhook/sync-to-maria/email-dnd")
-async def sync_maria_email_dnd(request: Request):
+async def sync_maria_email_dnd(request: Request, bg: BackgroundTasks):
     """Carl Email DND enabled → set Email DND in Maria's CRM."""
+    logging.info(f"[WEBHOOK ARRIVED] /sync-to-maria/email-dnd at {datetime.now(timezone.utc).isoformat()}")
     body = await request.json()
     email = _extract_email_from_webhook(body)
     if not email:
         raise HTTPException(status_code=400, detail="No email found in payload")
-    logging.info(f"[MARIA SYNC] email-dnd for {email}")
-    result = _sync_action_to_maria(email=email, action="set_email_dnd")
-    logging.info(f"[MARIA SYNC] Result: {json.dumps(result, default=str)}")
-    return result
+    name = _extract_name_from_webhook(body)
+    logging.info(f"[MARIA SYNC] email-dnd queued for {name} ({email})")
+    bg.add_task(_do_maria_sync, "/sync-to-maria/email-dnd", email, name, "set_email_dnd")
+    return {"status": "accepted", "route": "email-dnd", "email": email}
 
 
 @app.post("/webhook/sync-to-maria/delete")
-async def sync_maria_delete(request: Request):
+async def sync_maria_delete(request: Request, bg: BackgroundTasks):
     """Carl contact deleted → delete from Maria's CRM."""
+    logging.info(f"[WEBHOOK ARRIVED] /sync-to-maria/delete at {datetime.now(timezone.utc).isoformat()}")
     body = await request.json()
     email = _extract_email_from_webhook(body)
     if not email:
         raise HTTPException(status_code=400, detail="No email found in payload")
-    logging.info(f"[MARIA SYNC] delete for {email}")
-    result = _sync_action_to_maria(email=email, action="delete")
-    logging.info(f"[MARIA SYNC] Result: {json.dumps(result, default=str)}")
-    return result
+    name = _extract_name_from_webhook(body)
+    logging.info(f"[MARIA SYNC] delete queued for {name} ({email})")
+    bg.add_task(_do_maria_sync, "/sync-to-maria/delete", email, name, "delete")
+    return {"status": "accepted", "route": "delete", "email": email}
 
 
 @app.get("/health-check")
