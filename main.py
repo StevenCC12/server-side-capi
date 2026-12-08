@@ -67,6 +67,7 @@ WALLET_ALERT_COOLDOWN = 6 * 3600
 # --- Pending Orders / Slack Config ---
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
 SLACK_WEBHOOK_URL_WALLET = os.getenv("SLACK_WEBHOOK_URL_WALLET", SLACK_WEBHOOK_URL)
+SLACK_WEBHOOK_URL_ERRORS = os.getenv("SLACK_WEBHOOK_URL_ERRORS", SLACK_WEBHOOK_URL)
 PENDING_SPREADSHEET_ID = "1UFM8sHEmf8VUdJNadHbx98gJtnoaVyGej-0fesx-U1Q"
 
 PURCHASE_DEFAULT_VALUE = 21997.00
@@ -548,16 +549,17 @@ def _sync_action_to_maria(email: str, action: str, tag: str = None, contact_id: 
 
 # --- Pending Orders Helpers ---
 
-def _send_slack_message(text: str, blocks: list = None):
+def _send_slack_message(text: str, blocks: list = None, webhook_url: str = None):
     """Send a message to Slack via incoming webhook."""
-    if not SLACK_WEBHOOK_URL:
-        logging.warning("SLACK_WEBHOOK_URL not configured — skipping notification")
+    url = webhook_url or SLACK_WEBHOOK_URL
+    if not url:
+        logging.warning("Slack webhook URL not configured — skipping notification")
         return False
     payload = {"text": text}
     if blocks:
         payload["blocks"] = blocks
     try:
-        resp = requests.post(SLACK_WEBHOOK_URL, json=payload, timeout=10)
+        resp = requests.post(url, json=payload, timeout=10)
         resp.raise_for_status()
         return True
     except Exception as e:
@@ -1346,10 +1348,10 @@ def _do_maria_sync(route: str, email: str, name: str, action: str, tag: str = No
         result = _sync_action_to_maria(email=email, action=action, tag=tag)
         logging.info(f"[MARIA SYNC] {route} result for {email}: {json.dumps(result, default=str)}")
         if result.get("status") == "error":
-            _send_slack_message(f"⚠️ Maria sync failed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {result.get('error', 'unknown')}")
+            _send_slack_message(f"⚠️ Maria sync failed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {result.get('error', 'unknown')}", webhook_url=SLACK_WEBHOOK_URL_ERRORS)
     except Exception as e:
         logging.error(f"❌ [MARIA SYNC] {route} background task crashed for {email}: {e}")
-        _send_slack_message(f"🔥 Maria sync crashed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {e}")
+        _send_slack_message(f"🔥 Maria sync crashed\n• Route: `{route}`\n• Contact: {name} ({email})\n• Error: {e}", webhook_url=SLACK_WEBHOOK_URL_ERRORS)
 
 
 @app.post("/webhook/sync-to-maria/cant-attend")
